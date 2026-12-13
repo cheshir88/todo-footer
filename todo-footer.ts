@@ -20,16 +20,9 @@
  * deliberately removed — the vocabularies do not overlap in general, so it
  * only produced noise (see README "Known limitations").
  *
- * Three objective anomaly detectors (all from harness facts, no guessing):
- *  - Loop detector: the same tool call (same name + args) repeated ≥3× in a
- *    sliding window. Catches the model re-issuing identical edits/calls.
- *  - Error streak: ≥3 consecutive tool errors. Catches the model stuck in a
- *    failing loop.
- *  - Context pressure: context usage ≥30% — cumulative token cost grows
- *    super-linearly per turn, so the widget surfaces the current percentage.
- *    No action is suggested; the user decides how to proceed.
- *
- * Backup of the previous control-style version: todo-footer.ts.bak
+ * Anomaly detectors (loop / error streak / context pressure) were moved to
+ * the project extension `session-guard` so there is no duplication or extra
+ * lines in the widget.
  */
 
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -67,13 +60,9 @@ const UpdatePlanParams = Type.Object({
 
 const MAX_RECENT_ACTIONS = 8;
 const MAX_VISIBLE_TASKS = 7;
-
-// Anomaly detector thresholds.
-const MAX_SIGNATURES = 16; // sliding window for the loop detector
-const LOOP_THRESHOLD = 3; // ≥3 identical calls in the window ⇒ loop
-const ERROR_STREAK_THRESHOLD = 3; // ≥3 consecutive errors ⇒ streak
-const CONTEXT_WARN_PCT = 30; // start showing context pressure
-const CONTEXT_CRITICAL_PCT = 60; // escalate to red
+const NUDGE_AFTER_TURNS = 15; // gentle nudge if an open plan wasn't updated for 15 turns
+const MAX_NUDGES_WITHOUT_UPDATE = 2;
+const STALE_PLAN_CLEAR_TURNS = 3; // drop untouched previous-request plan after 3 turns of a new request
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -114,28 +103,6 @@ function summarizeToolCall(toolName: string, input: Record<string, unknown>): st
 	}
 }
 
-/** Cheap string hash (djb2) for call signatures. Not cryptographic. */
-function hashString(s: string): number {
-	let h = 5381;
-	for (let i = 0; i < s.length; i++) {
-		h = (Math.imul(33, h) + s.charCodeAt(i)) | 0;
-	}
-	return h >>> 0;
-}
-
-/** Stable signature of a tool call so identical calls hash equally. */
-function callSignature(toolName: string, args: unknown): string {
-	let json: string;
-	try {
-		json = JSON.stringify(args ?? {});
-	} catch {
-		// Fall back to a coarse string if args contain cycles (shouldn't happen
-		// for LLM tool inputs, but be safe).
-		json = String(args);
-	}
-	return `${toolName}:${hashString(json)}`;
-}
-
 // ─── Extension ───────────────────────────────────────────────────────────────
 
 export default function todoFooterExtension(pi: ExtensionAPI) {
@@ -143,24 +110,28 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 	let declaredTasks: Task[] = [];
 
 	// ── FACT channel (hard): derived from harness events ──
-	let currentAction: { toolName: string; summary: string; signature: string } | null = null;
+	let currentAction: { toolName: string; summary: string } | null = null;
 	let recentActions: FactAction[] = [];
 	let turnCount = 0;
 	let errorsThisSession = 0;
 
-	// ── Anomaly detector state (FACT-derived) ──
-	let recentSignatures: string[] = [];
-	let loopAlert: { toolName: string; count: number } | null = null;
-	let consecutiveErrors = 0;
-	let lastContextPercent: number | null = null;
-	// Previous-state flags so we notify only on the norm→anomaly transition,
-	// not on every turn while the anomaly persists.
-	let wasLooping = false;
-	let wasStreaking = false;
-	let wasContextHigh = false;
-
-	// ── UI state ──
+	// ── UI & nudge state ──
 	let widgetVisible = true;
+	let turnsSincePlanUpdate = 0;
+	let nudgesWithoutUpdate = 0;
+	let staleFromPrevPrompt = false;
+	let turnsSinceNewPrompt = 0;
+
+	function resetPlanTrackers(): void {
+		turnsSincePlanUpdate = 0;
+		nudgesWithoutUpdate = 0;
+		staleFromPrevPrompt = false;
+		turnsSinceNewPrompt = 0;
+	}
+
+	function hasOpenTasks(): boolean {
+		return declaredTasks.some((t) => t.status !== "done");
+	}
 
 	// ── Validation (light: schema already enforces shape; we only normalize) ──
 
@@ -236,40 +207,6 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 			);
 		}
 
-		// Context pressure (≥30%): cumulative token cost grows super-linearly per
-		// turn, so we surface the usage early. The widget only states the fact —
-		// the user decides what to do (no action suggestion).
-		if (lastContextPercent !== null && lastContextPercent >= CONTEXT_WARN_PCT) {
-			const severe = lastContextPercent >= CONTEXT_CRITICAL_PCT;
-			const color = severe ? "error" : "warning";
-			lines.push(
-				truncateToWidth(
-					`  ${theme.fg(color, `⚠ context ${lastContextPercent}%`)}`,
-					width,
-				),
-			);
-		}
-
-		// Loop detector: identical tool call repeated ≥3× in the recent window.
-		if (loopAlert) {
-			lines.push(
-				truncateToWidth(
-					`  ${theme.fg("warning", `⚠ loop: repeated identical calls (×${loopAlert.count}: ${loopAlert.toolName})`)}`,
-					width,
-				),
-			);
-		}
-
-		// Error streak: ≥3 consecutive tool errors.
-		if (consecutiveErrors >= ERROR_STREAK_THRESHOLD) {
-			lines.push(
-				truncateToWidth(
-					`  ${theme.fg("error", `⚠ error streak: ${consecutiveErrors} in a row`)}`,
-					width,
-				),
-			);
-		}
-
 		return lines;
 	}
 
@@ -281,7 +218,8 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 		const total = declaredTasks.length;
 		const pct = Math.round((done / total) * 100);
 
-		const header = `${theme.fg("accent", "🗣 Plan")} ${theme.fg("dim", "(declared by model)")} ${theme.fg("muted", `[${done}/${total}] ${pct}%`)}`;
+		const staleBadge = staleFromPrevPrompt ? ` ${theme.fg("dim", "(prev request)")}` : "";
+		const header = `${theme.fg("accent", "🗣 Plan")} ${theme.fg("dim", "(declared by model)")}${staleBadge} ${theme.fg("muted", `[${done}/${total}] ${pct}%`)}`;
 		lines.push(truncateToWidth(header, width));
 
 		// Discrepancy check (conservative): the model declared an in_progress step
@@ -387,7 +325,7 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 		// to keep the tool "top of mind" for the model, replacing the brittle
 		// once-per-session before_agent_start injection used in earlier versions.
 		promptGuidelines: [
-			"When starting a multi-step task (2+ steps), first declare a plan via the update_plan tool, then update task statuses (pending â in_progress â done) as you progress. This keeps the user informed of what you are doing.",
+			"When starting a multi-step task (2+ steps), first declare a plan via the update_plan tool, then update task statuses (pending → in_progress → done) as you progress. This keeps the user informed of what you are doing.",
 		],
 
 		parameters: UpdatePlanParams,
@@ -403,6 +341,7 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 			}
 
 			declaredTasks = normalized;
+			resetPlanTrackers();
 			updateWidget(ctx);
 
 			return {
@@ -423,6 +362,7 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 
 			if (sub === "clear") {
 				declaredTasks = [];
+				resetPlanTrackers();
 				updateWidget(ctx);
 				ctx.ui.notify("🧹 Plan cleared", "info");
 				return;
@@ -435,21 +375,8 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			// default: status — include active anomalies for at-a-glance triage.
-			const anomalies: string[] = [];
-			if (lastContextPercent !== null && lastContextPercent >= CONTEXT_WARN_PCT) {
-				anomalies.push(`context ${lastContextPercent}%`);
-			}
-			if (loopAlert) {
-				anomalies.push(`loop ×${loopAlert.count} (${loopAlert.toolName})`);
-			}
-			if (consecutiveErrors >= ERROR_STREAK_THRESHOLD) {
-				anomalies.push(`error streak: ${consecutiveErrors}`);
-			}
 			ctx.ui.notify(
-				`todo-footer: ${declaredTasks.length} task(s), turn ${turnCount}, widget ${widgetVisible ? "on" : "off"}` +
-					(anomalies.length > 0 ? `, anomalies: ${anomalies.join(", ")}` : "") +
-					`. /todo clear | /todo toggle`,
+				`todo-footer: ${declaredTasks.length} task(s), turn ${turnCount}, widget ${widgetVisible ? "on" : "off"}. /todo clear | /todo toggle`,
 				"info",
 			);
 		},
@@ -463,19 +390,33 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
-		// Context pressure is read once per turn (after the turn settles) rather
-		// than on every render — getContextUsage() is not free, and the value
-		// only changes meaningfully between turns.
-		const usage = ctx.getContextUsage();
-		lastContextPercent = usage?.percent ?? null;
-		// Notify only on the transition into context pressure.
-		const isContextHigh = lastContextPercent !== null && lastContextPercent >= CONTEXT_WARN_PCT;
-		if (isContextHigh && !wasContextHigh && ctx.hasUI) {
-			const severe = lastContextPercent! >= CONTEXT_CRITICAL_PCT;
-			ctx.ui.notify(`⚠ context ${lastContextPercent}%`, severe ? "error" : "warning");
+		if (declaredTasks.length === 0) return;
+
+		if (staleFromPrevPrompt) {
+			turnsSinceNewPrompt++;
+			if (turnsSinceNewPrompt >= STALE_PLAN_CLEAR_TURNS) {
+				declaredTasks = [];
+				resetPlanTrackers();
+				updateWidget(ctx);
+			}
+			return;
 		}
-		wasContextHigh = isContextHigh;
-		updateWidget(ctx);
+
+		if (!hasOpenTasks()) return;
+		turnsSincePlanUpdate++;
+		if (turnsSincePlanUpdate >= NUDGE_AFTER_TURNS && nudgesWithoutUpdate < MAX_NUDGES_WITHOUT_UPDATE) {
+			turnsSincePlanUpdate = 0;
+			nudgesWithoutUpdate++;
+			pi.sendMessage(
+				{
+					customType: "todo-footer-nudge",
+					content:
+						`[todo] Прошло ${NUDGE_AFTER_TURNS} ходов без обновления update_plan — отметь выполненные шаги и текущий шаг (или передай пустой список, если задача уже завершена).`,
+					display: false,
+				},
+				{ triggerTurn: false, deliverAs: "steer" },
+			);
+		}
 	});
 
 	pi.on("tool_execution_start", async (event, ctx) => {
@@ -487,7 +428,6 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 		currentAction = {
 			toolName: event.toolName,
 			summary: summarizeToolCall(event.toolName, input),
-			signature: callSignature(event.toolName, event.args),
 		};
 		updateWidget(ctx);
 	});
@@ -511,37 +451,7 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 			}
 			if (isError) {
 				errorsThisSession++;
-				consecutiveErrors++;
-			} else {
-				consecutiveErrors = 0;
 			}
-
-			// Loop detection: track a sliding window of call signatures. If the
-			// just-completed call's signature appears ≥3× in the window, flag it.
-			// The alert clears as soon as a non-repeating call lands.
-			const sig = currentAction.signature;
-			recentSignatures.push(sig);
-			if (recentSignatures.length > MAX_SIGNATURES) {
-				recentSignatures = recentSignatures.slice(-MAX_SIGNATURES);
-			}
-			const count = recentSignatures.filter((s) => s === sig).length;
-			loopAlert = count >= LOOP_THRESHOLD ? { toolName: event.toolName, count } : null;
-
-			// Notify only on the transition into a loop (not while it persists).
-			const isLooping = loopAlert !== null;
-			if (isLooping && !wasLooping && ctx.hasUI) {
-				const la = loopAlert!;
-				ctx.ui.notify(`⚠ loop: repeated identical calls (×${la.count}: ${la.toolName})`, "warning");
-			}
-			wasLooping = isLooping;
-
-			// Notify only on the transition into an error streak.
-			const isStreaking = consecutiveErrors >= ERROR_STREAK_THRESHOLD;
-			if (isStreaking && !wasStreaking && ctx.hasUI) {
-				ctx.ui.notify(`⚠ error streak: ${consecutiveErrors} in a row`, "error");
-			}
-			wasStreaking = isStreaking;
-
 			currentAction = null;
 		}
 		updateWidget(ctx);
@@ -557,7 +467,21 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 	// There is deliberately no `instructionAdded` flag — the system prompt is
 	// rebuilt per turn, so re-injecting each turn is correct and idiomatic.
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.messageType === "user" && declaredTasks.length > 0) {
+			if (!hasOpenTasks()) {
+				// Previous plan was 100% done — clear it automatically on the next user prompt.
+				declaredTasks = [];
+				resetPlanTrackers();
+				updateWidget(ctx);
+			} else {
+				// Previous plan had unfinished steps — mark as stale; auto-clears if untouched for 3 turns.
+				staleFromPrevPrompt = true;
+				turnsSinceNewPrompt = 0;
+				updateWidget(ctx);
+			}
+		}
+
 		const reminder =
 			"todo-footer: if the user's request is multi-step (2+ steps), declare a plan via the update_plan tool before doing the work, and update task statuses (pending → in_progress → done) as you progress. For single trivial actions (e.g. a one-line bash call) this is optional.";
 
@@ -575,36 +499,25 @@ export default function todoFooterExtension(pi: ExtensionAPI) {
 		recentActions = [];
 		turnCount = 0;
 		errorsThisSession = 0;
-		recentSignatures = [];
-		loopAlert = null;
-		consecutiveErrors = 0;
-		lastContextPercent = null;
-		wasLooping = false;
-		wasStreaking = false;
-		wasContextHigh = false;
+		resetPlanTrackers();
 		restoreIntent(ctx);
 		updateWidget(ctx);
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
 		// Compaction may drop entries; re-derive intent from surviving branch.
+		resetPlanTrackers();
 		restoreIntent(ctx);
 		updateWidget(ctx);
 	});
 
-		pi.on("session_shutdown", async (_event, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		currentAction = null;
 		recentActions = [];
 		declaredTasks = [];
 		turnCount = 0;
 		errorsThisSession = 0;
-		recentSignatures = [];
-		loopAlert = null;
-		consecutiveErrors = 0;
-		lastContextPercent = null;
-		wasLooping = false;
-		wasStreaking = false;
-		wasContextHigh = false;
+		resetPlanTrackers();
 		if (ctx.hasUI) {
 			ctx.ui.setWidget("todo-footer", undefined);
 		}
