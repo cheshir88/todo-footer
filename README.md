@@ -263,7 +263,7 @@ loop a single command:
 
 | Script | Action |
 |---|---|
-| `./check.sh` | `tsc --strict` against the globally installed Pi package (resolves sub-deps via a temp tsconfig). Non-zero exit on any error. |
+| `./check.sh` | `tsc --strict` against the installed Pi package — npm global or managed install; when both exist, the one matching `pi --version` is used (resolves sub-deps via a temp tsconfig). Non-zero exit on any error. |
 | `./deploy.sh` | Runs `check.sh` first (skip with `--no-check`), then copies `todo-footer.ts` into `~/.pi/agent/extensions/` and reminds you to `/reload`. |
 
 These live outside the extension on purpose — a `/todo deploy` command would run from the
